@@ -17,9 +17,7 @@ dist/
 # Poetry
 poetry.lock
 
-# Alembic
-backend/alembic/versions/*.py
-!backend/alembic/versions/.gitkeep
+# Alembic — migration files ARE committed (removed erroneous exclusion)
 
 # Node
 node_modules/
