@@ -10,45 +10,77 @@ cannot be built. All findings are from official documentation unless noted.
 **Question:** Can you programmatically set availability / 86 status on
 individual CatalogModifier objects?
 
-### Finding: Partial — modifier lists only, not individual modifiers
+### Finding: Yes — via single-modifier list restructuring (Approach B)
 
-Individual modifiers **cannot** be 86'd via the API. The specific blockers:
+Two workarounds were investigated. Approach A (delete/restore) is ruled out.
+Approach B (single-modifier lists) is the implementation path for V1.
 
-- `CatalogModifier` has no writable `available`, `sold_out`, or `hidden` field
-- `present_at_location_ids` / `absent_at_location_ids` exist on `CatalogObject`
-  but **cannot restrict individual modifiers by location** — confirmed in Square
-  developer forums; modifier availability always applies to all locations
-- `ModifierLocationOverrides.sold_out` was added in September 2023 and is
-  readable by third-party apps, but it is **read-only via API** — it can only be
-  set from Square Dashboard or a POS terminal
-- The Square Inventory API does not support modifiers at all (item variations only)
+---
 
-**What does work — modifier list level:**
+#### Approach A: Delete-and-restore — RULED OUT
+
+`DELETE /v2/catalog/object/{object_id}` is a **soft delete** (sets `is_deleted:
+true`), not hard delete. The modifier disappears from ordering UIs and linked
+delivery platforms. However:
+
+- **Cannot be reversed with the same ID.** Square docs state explicitly: "the
+  ID and version of the new object won't match those of the deleted object."
+- Restoration requires creating a new object with a new ID, **permanently
+  breaking references** in orders and inventory.
+- Repeated delete/recreate cycles double catalog size and degrade performance.
+
+**Verdict: Not viable for timed 86'ing. Do not use.**
+
+---
+
+#### Approach B: Single-modifier lists — CONFIRMED VIABLE
+
+**Concept:** Restructure each individually-86'able modifier as its own
+single-modifier list. Square explicitly allows modifier lists with exactly one
+modifier. Once structured this way, `UpdateItemModifierLists` can disable a
+single-modifier list on any item — effectively 86'ing that individual modifier
+on those items.
+
+**One-time catalog setup (migration, not per-86-cycle):**
+
+Each modifier that may be individually 86'd gets its own list:
+- "Jalapeños" → modifier list `Jalapeños` containing only modifier `Jalapeños`
+- "Avocado" → modifier list `Avocado` containing only modifier `Avocado`
+- etc.
+
+**86 a modifier on one or more items:**
 
 ```
 POST /v2/catalog/update-item-modifier-lists
 {
-  "item_ids": ["ITEM_ID"],
-  "modifier_lists_to_enable": ["LIST_ID"],
-  "modifier_lists_to_disable": ["LIST_ID"]
+  "item_ids": ["TACO_ITEM_ID", "BOWL_ITEM_ID"],
+  "modifier_lists_to_disable": ["JALAPENOS_LIST_ID"]
 }
 ```
 
-This enables or disables an **entire modifier list** on an item. You cannot
-disable a single modifier within a list via API.
+**Restore:**
 
-### Decision required for V1 planning
+```
+POST /v2/catalog/update-item-modifier-lists
+{
+  "item_ids": ["TACO_ITEM_ID", "BOWL_ITEM_ID"],
+  "modifier_lists_to_enable": ["JALAPENOS_LIST_ID"]
+}
+```
 
-The spec calls for "timed 86'ing for items AND modifiers with auto-restore."
-Options:
+- Up to 1,000 item IDs per call
+- Requires `ITEMS_WRITE` permission
+- **Fully reversible** — no data loss, no ID changes, no broken references
+- **Propagates in real-time** to Square Online and linked delivery platforms
+- **UI behavior:** modifier cleanly disappears from ordering UI; does not show
+  as grayed-out or unavailable — appropriate for 86'ing
 
-1. **Modifier-list-level 86'ing only** — implement 86 at the list level (e.g.,
-   disable the entire "Seasonal Additions" list), not individual modifiers.
-   Auto-restore works by re-enabling the list.
-2. **Cut modifiers from V1** — 86 items only; note individual modifier 86'ing
-   as blocked by Square API limitation.
+**Scalability:** With ~20 independently-86'able modifiers, setup creates 20
+additional catalog objects (negligible). Each 86/restore is a single API call.
 
-**Items are fully supported:**
+---
+
+**Items are fully supported (no restructuring needed):**
 
 ```
 POST /v2/catalog/batch-upsert
@@ -57,12 +89,20 @@ POST /v2/catalog/batch-upsert
     "objects": [{
       "type": "ITEM",
       "id": "ITEM_ID",
-      "absent_at_location_ids": ["LOCATION_ID"]   // 86 — removes from location
-      // present_at_location_ids: ["LOCATION_ID"] // restore
+      "absent_at_location_ids": ["LOCATION_ID"]    // 86
+      // present_at_location_ids: ["LOCATION_ID"]  // restore
     }]
   }]
 }
 ```
+
+### Pre-build requirement
+
+The single-modifier-list approach requires a **one-time catalog migration** in
+Square before the app's 86 feature can manage individual modifiers. This
+migration maps which modifiers Bloom & Rose needs to be able to 86 individually,
+restructures them as single-item lists, and records the list IDs in the app's
+database. This is a setup step, not ongoing overhead.
 
 ---
 
